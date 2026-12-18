@@ -26,6 +26,7 @@ import json
 import logging
 import re
 import sqlite3
+import threading
 import time
 from collections.abc import Container, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -113,6 +114,18 @@ _TIMELINE_LABEL_BUCKETS = {"Human": 0, "Mixed": 1, "AI": 2}
 #: Batch size for ``IN (...)`` lookups over an unbounded id/Message-ID set.
 #: SQLite's bound-parameter limit is 999 on older builds; stay well under it.
 _IN_CHUNK = 400
+
+#: Per-list reply-thread indexes (see :meth:`Store._list_thread_index`), keyed
+#: by ``(database path, list id)``. Building one reads every message row on the
+#: list, which costs about half a second on a 10,000-message list, so the
+#: result is kept between requests and reused while the list's message count
+#: and id range are unchanged. The columns a thread is derived from
+#: (``message_id``, ``in_reply_to``, ``date``) are never updated after insert,
+#: so an insert or a delete is the only change that can invalidate an entry,
+#: and either moves that signature. In-memory stores are never cached.
+_THREAD_INDEX_CACHE: dict[tuple[str, int], tuple[tuple[int, int, int], ThreadIndex]] = {}
+_THREAD_INDEX_LOCK = threading.Lock()
+_THREAD_INDEX_CACHE_MAX = 64
 
 
 # --- Settings keys ------------------------------------------------------------
@@ -813,6 +826,26 @@ class MergeSuggestion:
 
 
 @dataclass(frozen=True)
+class ThreadIndex:
+    """One list's messages grouped into reply threads.
+
+    A thread is a connected component of the list's ``In-Reply-To`` links,
+    resolved as :meth:`Store.thread_graph` resolves them (the first
+    angle-bracket token of the header, a self-reference ignored, the parent
+    looked up by Message-ID on the same list). Its root is its oldest message by
+    ``(date, id)``, undated messages sorting last; the root's primary key
+    identifies the thread.
+    """
+
+    #: Message primary key -> the primary key of its thread's root.
+    root_of: dict[int, int]
+    #: Root primary key -> the thread's message primary keys, oldest first.
+    members: dict[int, list[int]]
+    #: Message primary key -> the primary key of its stored parent, if any.
+    parent_of: dict[int, int]
+
+
+@dataclass(frozen=True)
 class MessageFilters:
     """Combinable filters for :meth:`Store.query_messages` and :meth:`Store.summary`.
 
@@ -834,6 +867,10 @@ class MessageFilters:
     has_score: bool | None = None
     cpm_min: float | None = None
     cpm_max: float | None = None
+    #: A reply thread, named by its root message's primary key (see
+    #: :meth:`Store.thread_members`). Resolved by the store, not by
+    #: :func:`_build_message_where`, because it needs the list's reply links.
+    thread: int | None = None
     page: int = 1
     per_page: int = DEFAULT_PER_PAGE
     sort: str = "date"
@@ -2851,6 +2888,21 @@ class Store:
 
     # -- dashboard: filtered message query + summary --------------------------
 
+    def _message_where(self, filters: MessageFilters) -> tuple[str, list[Any]]:
+        """:func:`_build_message_where` plus the ``thread`` filter.
+
+        The thread is resolved to its member primary keys here (see
+        :meth:`thread_members`) and bound as one JSON array, so a thread of any
+        size takes a single parameter. An unknown thread matches nothing.
+        """
+        where, params = _build_message_where(filters)
+        if filters.thread is None:
+            return where, params
+        members = self.thread_members(filters.thread)
+        clause = "m.id IN (SELECT value FROM json_each(?))"
+        where = f"{where} AND {clause}" if where else f" WHERE {clause}"
+        return where, [*params, json.dumps(members)]
+
     def query_messages(self, filters: MessageFilters) -> tuple[list[dict[str, Any]], int]:
         """Return ``(rows, total)`` for ``filters`` — the explorer's data source.
 
@@ -2868,7 +2920,7 @@ class Store:
         NULL (see :meth:`recompute_timing`). Sorting on ``timing_cpm`` puts the
         rows without a rate last whichever direction is asked for.
         """
-        where, params = _build_message_where(filters)
+        where, params = self._message_where(filters)
         total = self.conn.execute(
             "SELECT COUNT(*) AS c" + _MESSAGE_FROM + where, params
         ).fetchone()["c"]
@@ -2898,9 +2950,11 @@ class Store:
         ``flagged`` means a label in :data:`FLAGGED_LABELS`. Each ``by_list`` row
         repeats its own gated count as ``too_short_count`` beside its
         ``label_counts``, so a per-list mix bar can draw the same trailing grey
-        segment the whole-selection bar draws from ``too_short``.
+        segment the whole-selection bar draws from ``too_short``. ``lists`` and
+        ``senders`` count the distinct lists and senders in the selection, a
+        sender being a person, or an address linked to no person.
         """
-        where, params = _build_message_where(filters)
+        where, params = self._message_where(filters)
         base = _MESSAGE_FROM + where
 
         totals = self.conn.execute(
@@ -2908,7 +2962,10 @@ class Store:
             "COUNT(CASE WHEN e.status = 'ok' THEN 1 END) AS extracted, "
             "COUNT(s.id) AS scored, "
             "COUNT(CASE WHEN e.status = 'too_short' THEN 1 END) AS too_short, "
-            "AVG(s.fraction_ai) AS avg_fraction_ai" + base,
+            "AVG(s.fraction_ai) AS avg_fraction_ai, "
+            "COUNT(DISTINCT m.list_id) AS lists, "
+            "COUNT(DISTINCT CASE WHEN a.person_id IS NOT NULL THEN 'p' || a.person_id "
+            "WHEN m.address_id IS NOT NULL THEN 'a' || m.address_id END) AS senders" + base,
             params,
         ).fetchone()
 
@@ -2986,6 +3043,8 @@ class Store:
             "scored": totals["scored"],
             "too_short": totals["too_short"],
             "avg_fraction_ai": totals["avg_fraction_ai"],
+            "lists": totals["lists"],
+            "senders": totals["senders"],
             "label_distribution": label_distribution,
             "timing_distribution": timing_distribution,
             "by_list": by_list,
@@ -3010,7 +3069,7 @@ class Store:
         or unparseable cannot be placed on a time axis; they are counted in
         ``undated`` and carried by no point.
         """
-        where, params = _build_message_where(filters)
+        where, params = self._message_where(filters)
         cursor = self.conn.execute(
             "SELECT m.id AS id, m.date AS date, e.status AS status, s.label AS label"
             + _MESSAGE_FROM
@@ -3363,6 +3422,254 @@ class Store:
         address_entries = _collect("email", [a.strip().lower() for a in addresses])
 
         return {"start": start, "end": end, "persons": persons, "addresses": address_entries}
+
+    # -- dashboard: reply threads ---------------------------------------------
+
+    def _list_thread_index(self, list_id: int) -> ThreadIndex:
+        """Group every message on ``list_id`` into reply threads (see :class:`ThreadIndex`).
+
+        Cached per database file and list (see :data:`_THREAD_INDEX_CACHE`).
+        """
+        sig_row = self.conn.execute(
+            "SELECT COUNT(*), COALESCE(MIN(id), 0), COALESCE(MAX(id), 0) "
+            "FROM messages WHERE list_id = ?",
+            (list_id,),
+        ).fetchone()
+        sig = (int(sig_row[0]), int(sig_row[1]), int(sig_row[2]))
+        key = None if self.path == ":memory:" else (str(Path(self.path).resolve()), list_id)
+        if key is not None:
+            with _THREAD_INDEX_LOCK:
+                hit = _THREAD_INDEX_CACHE.get(key)
+            if hit is not None and hit[0] == sig:
+                return hit[1]
+
+        rows = self.conn.execute(
+            "SELECT id, message_id, in_reply_to, date FROM messages WHERE list_id = ?",
+            (list_id,),
+        ).fetchall()
+        ids = [row["id"] for row in rows]
+        by_mid = {row["message_id"]: row["id"] for row in rows}
+        up: dict[int, int] = {pk: pk for pk in ids}
+
+        def find(pk: int) -> int:
+            while up[pk] != pk:
+                up[pk] = up[up[pk]]
+                pk = up[pk]
+            return pk
+
+        parent_of: dict[int, int] = {}
+        for row in rows:
+            if not row["in_reply_to"]:
+                continue
+            parent_mid = _parent_message_id(row["in_reply_to"])
+            if parent_mid == row["message_id"]:
+                continue
+            parent = by_mid.get(parent_mid)
+            if parent is None:
+                continue
+            parent_of[row["id"]] = parent
+            up[find(row["id"])] = find(parent)
+
+        dates = {row["id"]: row["date"] for row in rows}
+
+        def age(pk: int) -> tuple[bool, str, int]:
+            d = dates.get(pk)
+            return (not d, d or "", pk)
+
+        groups: dict[int, list[int]] = {}
+        for pk in ids:
+            groups.setdefault(find(pk), []).append(pk)
+        members: dict[int, list[int]] = {}
+        root_of: dict[int, int] = {}
+        for group in groups.values():
+            group.sort(key=age)
+            members[group[0]] = group
+            for pk in group:
+                root_of[pk] = group[0]
+        index = ThreadIndex(root_of=root_of, members=members, parent_of=parent_of)
+
+        if key is not None:
+            with _THREAD_INDEX_LOCK:
+                if len(_THREAD_INDEX_CACHE) >= _THREAD_INDEX_CACHE_MAX:
+                    _THREAD_INDEX_CACHE.pop(next(iter(_THREAD_INDEX_CACHE)))
+                _THREAD_INDEX_CACHE[key] = (sig, index)
+        return index
+
+    def thread_members(self, thread_id: int) -> list[int]:
+        """The primary keys of every message in the thread ``thread_id`` names.
+
+        ``thread_id`` is normally the thread's root (see :class:`ThreadIndex`);
+        any member's primary key names the same thread. Returns the members
+        oldest first, or an empty list when no such message is stored.
+        """
+        row = self.conn.execute(
+            "SELECT list_id FROM messages WHERE id = ?", (thread_id,)
+        ).fetchone()
+        if row is None:
+            return []
+        index = self._list_thread_index(row["list_id"])
+        root = index.root_of.get(thread_id)
+        return list(index.members.get(root, [])) if root is not None else []
+
+    def thread_summaries(
+        self,
+        *,
+        list_name: str | None = None,
+        person_id: int | None = None,
+        address: str | None = None,
+        q: str | None = None,
+    ) -> dict[str, Any]:
+        """The reply threads in one dashboard scope (for ``GET /api/threads``).
+
+        The scope is a list, a sender (``person_id`` or ``address``, as the
+        message filters define them), or both. With a list alone every thread on
+        the list is returned; with a sender, only the threads the sender took
+        part in — on ``list_name`` when given, otherwise on every list the
+        sender posted to. ``q`` keeps the threads whose root subject contains it
+        (case-insensitive). At least one of ``list_name`` and a sender is
+        required.
+
+        Returns ``{"start": s, "end": e, "total": n, "threads": [...]}``,
+        ``start``/``end`` the epoch seconds of the earliest and latest dated
+        message across the returned threads (``None`` when there is none).
+        Each thread is ``{"id": <root pk>, "list": …, "subject": <root
+        subject>, "count": <messages>, "people": <distinct senders>, "first": t,
+        "last": t, "label_counts": {...}, "too_short": n, "mine": <the scope
+        sender's messages, or the whole count without a sender>, "points":
+        [[id, t, bucket, mine, parent_id, timing_cpm], ...]}`` — a point per
+        dated message, oldest first, ``bucket`` indexing
+        :data:`TIMELINE_BUCKETS`, ``mine`` 1 or 0, ``parent_id`` the stored
+        parent's primary key (``None`` for none) and ``timing_cpm`` the stored
+        reply rate. Senders are counted by person, or by address when the
+        address is linked to no person. Threads are ordered by their latest
+        message, newest first.
+        """
+        has_sender = person_id is not None or bool(address)
+        if list_name is None and not has_sender:
+            raise ValueError("a thread scope needs a list, a sender, or both")
+        empty: dict[str, Any] = {"start": None, "end": None, "total": 0, "threads": []}
+
+        list_ids: list[int]
+        if list_name is not None:
+            list_row = self.conn.execute(
+                "SELECT id FROM lists WHERE name = ?", (list_name,)
+            ).fetchone()
+            if list_row is None:
+                return empty
+            list_ids = [list_row["id"]]
+        else:
+            list_ids = []
+
+        sender_pks: dict[int, set[int]] = {}
+        if has_sender:
+            is_sender, _, sender_params = _sender_scope(person_id, address)
+            sql = (
+                "SELECT m.id AS id, m.list_id AS list_id FROM messages m "
+                "JOIN addresses a ON a.id = m.address_id WHERE " + is_sender
+            )
+            params: list[Any] = list(sender_params)
+            if list_ids:
+                sql += " AND m.list_id = ?"
+                params.append(list_ids[0])
+            for row in self.conn.execute(sql, params):
+                sender_pks.setdefault(row["list_id"], set()).add(row["id"])
+            list_ids = sorted(sender_pks)
+
+        needle = q.strip().lower() if q else ""
+        list_names = {
+            row["id"]: row["name"]
+            for row in self.conn.execute(
+                "SELECT id, name FROM lists WHERE id IN (SELECT value FROM json_each(?))",
+                (json.dumps(list_ids),),
+            )
+        }
+
+        threads: list[dict[str, Any]] = []
+        start: int | None = None
+        end: int | None = None
+        for list_id in list_ids:
+            index = self._list_thread_index(list_id)
+            if has_sender:
+                roots = sorted({index.root_of[pk] for pk in sender_pks.get(list_id, ())})
+            else:
+                roots = sorted(index.members)
+            member_pks = [pk for root in roots for pk in index.members[root]]
+            details: dict[int, sqlite3.Row] = {}
+            for chunk in _in_chunks(member_pks, 20000):
+                for row in self.conn.execute(
+                    "SELECT m.id AS id, m.date AS date, m.subject AS subject, "
+                    "m.address_id AS address_id, a.person_id AS person_id, "
+                    "a.email AS email, m.timing_cpm AS timing_cpm, "
+                    "e.status AS status, s.label AS label "
+                    "FROM messages m "
+                    "LEFT JOIN addresses a ON a.id = m.address_id "
+                    "LEFT JOIN extractions e ON e.message_id = m.id "
+                    "LEFT JOIN scores s ON s.extraction_id = e.id "
+                    "WHERE m.id IN (SELECT value FROM json_each(?))",
+                    (json.dumps(list(chunk)),),
+                ):
+                    details[row["id"]] = row
+            mine_set = sender_pks.get(list_id, set())
+            for root in roots:
+                root_row = details.get(root)
+                subject = (root_row["subject"] if root_row else None) or ""
+                if needle and needle not in subject.lower():
+                    continue
+                people: set[tuple[str, int]] = set()
+                label_counts: dict[str, int] = {}
+                too_short = 0
+                mine = 0
+                points: list[list[Any]] = []
+                first: int | None = None
+                last: int | None = None
+                members = index.members[root]
+                for pk in members:
+                    row = details.get(pk)
+                    if row is None:
+                        continue
+                    if row["person_id"] is not None:
+                        people.add(("p", row["person_id"]))
+                    elif row["address_id"] is not None:
+                        people.add(("a", row["address_id"]))
+                    if row["label"] is not None:
+                        label_counts[row["label"]] = label_counts.get(row["label"], 0) + 1
+                    if row["status"] == "too_short":
+                        too_short += 1
+                    own = 1 if (not has_sender or pk in mine_set) else 0
+                    mine += own
+                    t = _epoch_seconds(row["date"])
+                    if t is None:
+                        continue
+                    first = t if first is None or t < first else first
+                    last = t if last is None or t > last else last
+                    bucket = (
+                        3
+                        if row["status"] == "too_short"
+                        else _TIMELINE_LABEL_BUCKETS.get(row["label"], 4)
+                    )
+                    points.append([pk, t, bucket, own, index.parent_of.get(pk), row["timing_cpm"]])
+                points.sort(key=lambda p: (p[1], p[0]))
+                if first is not None:
+                    start = first if start is None or first < start else start
+                    end = last if end is None or last > end else end  # type: ignore[operator]
+                threads.append(
+                    {
+                        "id": root,
+                        "list": list_names.get(list_id),
+                        "subject": subject,
+                        "count": len(members),
+                        "people": len(people),
+                        "first": first,
+                        "last": last,
+                        "label_counts": label_counts,
+                        "too_short": too_short,
+                        "mine": mine,
+                        "points": points,
+                    }
+                )
+
+        threads.sort(key=lambda t: (t["last"] is not None, t["last"] or 0, t["id"]), reverse=True)
+        return {"start": start, "end": end, "total": len(threads), "threads": threads}
 
     # -- dashboard: list thread graph ------------------------------------------
 

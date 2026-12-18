@@ -4,7 +4,8 @@
 // filter bar writes into it; the views read `asParams()` and pass it straight
 // to the API (the param names match webapp/api.py: list, address, person,
 // date_from, date_to, label, min_likelihood, max_likelihood, q, has_score,
-// cpm_min, cpm_max, sort, order, page, per_page).
+// cpm_min, cpm_max, thread, sort, order, page, per_page). `thread` names a reply
+// thread by its root message's primary key (GET /api/threads).
 //
 // URL sync (for agent 2): call `bindToRouter(router)` once from main.js after
 // the router is created. From then on:
@@ -30,6 +31,7 @@ const DEFAULTS = {
   has_score: '',
   cpm_min: '',
   cpm_max: '',
+  thread: '',
   sort: 'date',
   order: 'desc',
   page: 1,
@@ -63,6 +65,7 @@ const PAGE_RESETTING = new Set([
   'has_score',
   'cpm_min',
   'cpm_max',
+  'thread',
   'sort',
   'order',
   'per_page',
@@ -97,7 +100,7 @@ export const useFiltersStore = defineStore('filters', {
       const keys = [
         'list', 'address', 'person', 'date_from', 'date_to',
         'label', 'min_likelihood', 'max_likelihood', 'q', 'has_score',
-        'cpm_min', 'cpm_max',
+        'cpm_min', 'cpm_max', 'thread',
       ]
       return keys.some((k) => state[k] !== '' && state[k] !== null && state[k] !== undefined)
     },

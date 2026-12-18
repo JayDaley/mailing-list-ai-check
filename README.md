@@ -9,8 +9,9 @@ AI-detection API). A Flask + Vue web dashboard reads the results.
 
 ![The dashboard with no filter applied](docs/images/dashboard.png)
 
-The dashboard is one screen: the messages pane across the top, the lists and
-senders panes below, and a message drawer over them.
+The dashboard is one screen that adapts to the current scope (a list, a sender,
+both, and optionally one reply thread): a scope heading and timeline across the
+top, the messages table filling the rest, and a message drawer over them.
 
 ### Limitations
 
@@ -263,49 +264,79 @@ For a production view, build the front end (`make build`) first; `mail-ai-web`
 then serves `frontend/dist` directly. For front-end development, use the
 two-terminal workflow (see `make dev`).
 
-All dates and times on the dashboard are shown in UTC, including the "last
-synced" stamp in the lists pane.
+All dates and times on the dashboard are shown in UTC, including the "synced"
+stamp of a list.
 
-One filter — list, sender (person or address), date range, subject/text search,
-Pangram label, AI-score range and reply rate — drives all three panes at once,
-and the filter state lives in the URL query string, so any view of the data is a
-shareable link.
+One filter — list, sender (person or address), reply thread, date range,
+subject/text search, Pangram label, AI-score range and reply rate — drives the
+whole screen, and the filter state lives in the URL query string, so any view of
+the data is a shareable link. The list, the sender and the thread make up the
+scope; the screen is arranged around it, top to bottom:
 
-- **Messages** (top) — a sortable, infinite-scrolling table of the messages under
-  the current filter, with the detection mix of that set beside the count and a
-  row of filter controls under the column headings. The last column, Chars/min,
-  carries the reply-timing rate (see below), filtered by a minimum and/or a
-  maximum rate. Clicking a row opens the message drawer.
-- **Lists** (lower left) — with no list in the filter, every list with its message
-  count and aggregate detection mix. "Add list" and each row's "Add" button run
-  the three pipeline stages from the dashboard ("Run process ($)"), so a list can
-  be pulled, extracted and scored without the CLI. "Timelines" opens a screen
-  stacking one activity timeline per list with messages on a shared time axis.
-- **Senders** (lower right) — one row per sender: a person (a group of linked
-  addresses) or a single unlinked address, searchable and sortable by volume or
-  AI share. The ⇄ control links addresses into one person, with groupings
-  suggested from matching display names, so one contributor's mail is analyzed
-  together. Two kinds of sender are omitted unless "Show all" is on: senders
-  whose mail is all auto-generated, and so never scored, and shared addresses
-  that carry mail written by many people (`noreply@ietf.org`, the datatracker).
-  A shared address's messages are still scored and counted elsewhere.
+- **Scope heading** — one line naming the scope: "All mail", a LIST tag and the
+  list name, a SENDER tag with the sender's name and address, or both joined by
+  a ":" ("LIST quic : SENDER …"), followed by a THREAD tag and subject when a
+  thread is in scope. Each × takes that part out of the scope. The same line
+  carries the scope's figures (messages, scored, Mixed, AI, and senders, lists
+  or threads as they apply), a list's last sync time and its "fetch…" button,
+  and the scope's detection-mix bar, whose segments filter the messages table by
+  label. "+ list", "+ sender" and "+ thread" add the missing part: the first two
+  open the lists index or the senders table in a floating panel, the third
+  focuses the thread search.
+- **Timeline** — with nothing in scope, a full-width timeline of all mail; with a
+  list and/or a sender, the timeline and thread panel (below). Dragging across a
+  timeline sets the date window. Timelines adapt to volume: each message is an
+  individual bar while every time bin holds one, and where messages outnumber
+  the pixels the bins become columns, height scaling with the bin's count and
+  color stacking its detection mix; clicking a column filters the messages
+  table to its date span.
+- **Lists and Senders** (nothing in scope) — a short band holding the two tables
+  side by side. Lists: every list with its message count, history and aggregate
+  detection mix; "Add list" and each row's "Add" button run the three pipeline
+  stages from the dashboard ("Run process ($)"), so a list can be pulled,
+  extracted and scored without the CLI; "Rebuild index" re-reads the server's
+  folder list; "Timelines" opens a screen stacking one activity timeline per
+  list on a shared time axis. Senders: one row per sender — a person (a group of
+  linked addresses) or a single unlinked address — searchable and sortable by
+  volume or AI share. The ⇄ control links addresses into one person, with
+  groupings suggested from matching display names, so one contributor's mail is
+  analyzed together. Two kinds of sender are omitted unless "Show all" is on:
+  senders whose mail is all auto-generated, and so never scored, and shared
+  addresses that carry mail written by many people (`noreply@ietf.org`, the
+  datatracker). A shared address's messages are still scored and counted
+  elsewhere. Clicking a list or a sender puts it in scope.
+- **Chip strip** (a list or a sender alone in scope) — one line of chips for the
+  level below: the list's top senders, or the lists the sender posted to, each
+  with its count and detection mix. A chip adds itself to the scope. The
+  trailing button opens the full table: the list's senders table, or the
+  sender's per-list activity with two rugs per list — the messages this sender's
+  replies point at, and other senders' replies to this sender.
+- **Messages** — a sortable, infinite-scrolling table of the messages under the
+  current filter, with the detection mix of that set beside the count and a row
+  of filter controls under the column headings. The List column is left out
+  while a list is in scope and the From column while a sender is; the table
+  never narrows below the width its visible columns need. Under the subject
+  search, the thread picker suggests the threads in the current scope. The last
+  column, Chars/min, carries the reply-timing rate (see below), filtered by a
+  minimum and/or a maximum rate. Clicking a row opens the message drawer.
 
-With a list in the filter, the lists pane becomes that list's statistics —
-message and scored counts, the detection mix, a timeline of the list's whole
-history, and a thread chart — and the senders pane narrows to the senders who
-posted to it. Timelines adapt to volume: each message is an individual bar
-while every time bin holds one, and where messages outnumber the pixels the
-bins become columns, height scaling with the bin's count and color stacking
-its detection mix; clicking a column filters the messages table to its date
-span.
+The thread panel appears whenever a list and/or a sender is in scope. Its left
+part holds the scope's timeline — every message of the list, of the sender, or
+of the sender on that list — and, under it, one row per reply thread with the
+thread's messages as dots on the same time axis, each reply joined to its parent
+by a line that is tinted by the reply's chars/minute rate where that rate is
+flagged. Its right part lists the threads row by row: subject, list (sender
+scope only), messages, people and detection mix, with a search box and sortable
+captions. A thread is a connected component of a list's `In-Reply-To` links,
+named by its oldest message. With a sender in scope only the threads the sender
+took part in are listed, and the sender's own messages are the filled dots.
+While a date window is set, only threads active in it are listed. Clicking a row
+puts the thread in scope, which narrows the messages table to it; clicking a dot
+opens that message. The panel's height is set with the handle under it.
 
-![The dashboard filtered to one list](docs/images/dashboard-list.png)
+![The dashboard with one list in scope](docs/images/dashboard-list.png)
 
-With a sender in the filter, the senders pane becomes that sender's profile:
-posts, detection mix, and per-list activity with two rugs — the messages this
-sender's replies point at, and other senders' replies to this sender.
-
-![The dashboard filtered to one sender](docs/images/dashboard-sender.png)
+![The dashboard with one sender in scope](docs/images/dashboard-sender.png)
 
 The message drawer, opened from any row and deep-linked at `/messages/<id>`,
 shows the message metadata and reply-timing band, the analysis card (the Pangram
@@ -326,7 +357,8 @@ was and was not given.
 
 The header holds the store's unfiltered totals, the "Use Pangram v3 (old)"
 detector switch, and an Anonymous toggle that hides the sender-identifying parts
-of the interface: the From column, the senders pane, and the sender filters.
+of the interface: the From column, the senders table, the sender chips, and the
+sender filters.
 
 The ⓘ button beside the app name in the header opens a documentation panel: a
 file list on the left, the rendered Markdown on the right. It shows `README.md`,

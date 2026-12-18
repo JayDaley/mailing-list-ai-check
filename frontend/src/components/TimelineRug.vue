@@ -20,6 +20,12 @@
 //
 // Hovering a column shows its bin (date, count, mix) in a fixed tooltip after
 // a short delay — far shorter than the native title delay it replaces.
+//
+// With `brush` set, dragging across the plot selects a date window: the drag
+// emits `brush` with the window as {from, to} YYYY-MM-DD bounds (the same
+// shape `range` uses), and `selFrom`/`selTo` (epoch ms) draw the window that is
+// currently applied as an outlined band. A drag shorter than a few pixels is a
+// click, so the columns keep their `open` and `range` behaviour.
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 
 import { fmtDate, fmtInt } from '../lib/format'
@@ -32,8 +38,13 @@ const props = defineProps({
   start: { type: Number, default: null },
   end: { type: Number, default: null },
   height: { type: Number, default: 14 },
+  // Drag-to-select a date window (emits `brush`).
+  brush: { type: Boolean, default: false },
+  // The applied window (epoch ms), drawn as a band; null → open-ended side.
+  selFrom: { type: Number, default: null },
+  selTo: { type: Number, default: null },
 })
-const emit = defineEmits(['open', 'range'])
+const emit = defineEmits(['open', 'range', 'brush'])
 
 // --- measured width -----------------------------------------------------------
 const rootEl = ref(null)
@@ -143,10 +154,70 @@ function isoDay(t) {
 
 function onClick(col) {
   hideTip()
+  if (suppressClick) return
   const b = col.bin
   if (b.single) emit('open', b.single.id)
   else emit('range', { from: isoDay(b.tMin), to: isoDay(b.tMax + 24 * 60 * 60 * 1000) })
 }
+
+// --- drag-to-select (brush) ----------------------------------------------------
+const DRAG_MIN = 4 // px of travel before a press counts as a drag
+const drag = ref(null) // {x0, x1} in px while dragging, else null
+let pressX = null
+let suppressClick = false
+
+function localX(event) {
+  const rect = rootEl.value.getBoundingClientRect()
+  return Math.min(Math.max(event.clientX - rect.left, 0), rect.width)
+}
+
+function timeAt(x) {
+  const { s, e } = domain.value
+  const w = width.value || 1
+  return s + (x / w) * (e - s)
+}
+
+function onPointerDown(event) {
+  if (!props.brush || event.button !== 0 || !rootEl.value) return
+  pressX = localX(event)
+  rootEl.value.setPointerCapture?.(event.pointerId)
+}
+
+function onPointerMove(event) {
+  if (pressX == null) return
+  const x = localX(event)
+  if (!drag.value && Math.abs(x - pressX) < DRAG_MIN) return
+  hideTip()
+  drag.value = { x0: Math.min(pressX, x), x1: Math.max(pressX, x) }
+}
+
+function onPointerUp() {
+  if (pressX == null) return
+  pressX = null
+  const d = drag.value
+  drag.value = null
+  if (!d) return
+  suppressClick = true
+  setTimeout(() => {
+    suppressClick = false
+  }, 0)
+  const t0 = timeAt(d.x0)
+  const t1 = timeAt(d.x1)
+  emit('brush', { from: isoDay(t0), to: isoDay(t1 + 24 * 60 * 60 * 1000) })
+}
+
+// The band drawn over the plot: the live drag, else the applied window.
+const band = computed(() => {
+  if (drag.value) return { left: drag.value.x0 + 'px', width: drag.value.x1 - drag.value.x0 + 'px' }
+  if (!props.brush || (props.selFrom == null && props.selTo == null)) return null
+  const { s, e } = domain.value
+  const lo = Math.max(props.selFrom ?? s, s)
+  const hi = Math.min(props.selTo ?? e, e)
+  if (!(hi > lo)) return null
+  const left = ((lo - s) / (e - s)) * 100
+  const right = ((hi - s) / (e - s)) * 100
+  return { left: left + '%', width: Math.max(right - left, 0.3) + '%' }
+})
 
 // --- hover tooltip -----------------------------------------------------------
 // One fixed-position box naming the hovered column's bin, teleported to the
@@ -198,7 +269,16 @@ function hideTip() {
 </script>
 
 <template>
-  <span ref="rootEl" class="timeline-rug" :style="{ height: height + 'px' }">
+  <span
+    ref="rootEl"
+    class="timeline-rug"
+    :class="{ 'tlr-brush': brush }"
+    :style="{ height: height + 'px' }"
+    @pointerdown="onPointerDown"
+    @pointermove="onPointerMove"
+    @pointerup="onPointerUp"
+    @pointercancel="onPointerUp"
+  >
     <span
       v-for="c in columns"
       :key="c.key"
@@ -216,6 +296,7 @@ function hideTip() {
         :style="{ flexGrow: seg.grow, background: seg.color }"
       ></span>
     </span>
+    <span v-if="band" class="tlr-band" :style="band"></span>
     <Teleport to="body">
       <div v-if="tip" class="tlr-tip" :style="tipStyle">{{ tip }}</div>
     </Teleport>
@@ -228,6 +309,23 @@ function hideTip() {
   display: block;
   min-width: 0;
   overflow: hidden;
+}
+.tlr-brush {
+  cursor: crosshair;
+  user-select: none;
+  touch-action: none;
+}
+/* The selected date window: an outlined band over the columns, inert to the
+   pointer so the columns under it stay hoverable. */
+.tlr-band {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border: 2px solid var(--accent);
+  border-radius: 3px;
+  background: rgba(47, 111, 235, 0.08);
+  pointer-events: none;
+  box-sizing: border-box;
 }
 .tlr-col {
   position: absolute;

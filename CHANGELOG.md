@@ -37,6 +37,26 @@ code blocks, no release section appears before the first `## [` header.
 
 No 1.1.0 release exists: the version went from 1.0.5 to 1.2.0.
 
+## [1.25.1] - 2026-12-18
+
+Summary: The dashboard becomes one screen that adapts to the scope, with a scope heading, a timeline-and-thread panel, a chip strip and a full-width messages table.
+
+- A one-line scope heading names "All mail", the list, the sender, or "List : Sender", plus a selected thread, each with a × that takes it out of the scope, and carries the scope's figures, detection-mix bar, a list's sync time and "fetch…" button, and "+ list" / "+ sender" / "+ thread" buttons.
+- With a list and/or a sender in scope, a resizable panel shows the scope's timeline over one row per reply thread on the same time axis (replies joined to their parents, tinted by flagged chars/minute rates) beside a searchable, sortable thread list; it replaces the list pane's thread-chart lightbox.
+- The thread list is ordered by each thread's first message, oldest first, by default, has a sortable Started column, and hides one-message threads until its "1-message" box is ticked; a selected one-message thread stays listed.
+- With a sender in scope the thread panel lists only the threads the sender took part in and draws the sender's messages as filled dots and others' as hollow ones.
+- Dragging across a timeline sets the date window, which the timeline draws as an outlined band; the thread list then keeps the threads active in that window.
+- With nothing in scope, a full-width timeline of all mail sits over a 230px band holding the Lists and Senders tables side by side, replacing the full-height lower panes.
+- A chip strip under the panel lists the list's top senders or the sender's lists; a chip adds itself to the scope, and the trailing button opens the full senders table or the sender's per-list activity with its reply rugs.
+- The messages table spans the full width, hides the List column while a list is in scope and the From column while a sender is, and narrows only by the width of the hidden columns.
+- A thread picker under the subject search in the messages table suggests the threads of the current scope and sets the new `thread` filter.
+- New `GET /api/threads` returns the reply threads of a list, a sender (across lists) or both, each identified by its root message's primary key, with per-message points for the thread panel.
+- `GET /api/messages`, `/api/summary` and `/api/messages/timeline` accept a `thread` parameter that selects one reply thread, resolved from the list's In-Reply-To links without a schema change.
+- `GET /api/summary` reports `lists` and `senders`, the distinct lists and senders in the selection.
+- Per-list thread groupings are cached in the server process and rebuilt when the list's message count or id range changes.
+- The list-statistics and sender-profile modes of the Lists and Senders panes are removed; their figures, timelines and activity tables move to the scope heading, the thread panel and the chip strip.
+- The list fetch-and-check popover is a shared component used by the lists table and the scope heading.
+
 ## [1.25.0] - 2026-11-17
 
 Summary: Adopt extraction generation 10 from email-reply-extractor 1.6.0 without the optional stage-2 evidence arguments.

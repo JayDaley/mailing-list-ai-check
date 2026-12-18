@@ -1,6 +1,6 @@
 // Small UI-preference store: "anonymous mode" (hides sender-identifying UI),
-// the draggable pane split percentages (topPct / leftPct), the table row
-// density, and the Senders pane's "Show all" switch. All are persisted to
+// the thread panel's height (threadPanelH, set by its drag handle), the table
+// row density, and the Senders pane's "Show all" switch. All are persisted to
 // localStorage so the choices survive reloads.
 //
 // The first three are display-only. showAllSenders is the exception: it is a
@@ -11,15 +11,12 @@ import { defineStore } from 'pinia'
 
 const STORAGE_KEY = 'mail-ai:anonymous'
 const SHOW_ALL_SENDERS_KEY = 'mail-ai:showAllSenders'
-const TOP_KEY = 'mail-ai:topPct'
-const LEFT_KEY = 'mail-ai:leftPct'
+const THREAD_H_KEY = 'mail-ai:threadPanelH'
 const DENSITY_KEY = 'mail-ai:density'
 
-// Clamp bounds for the pane splits (percent of the content / lower-row box).
-const TOP_MIN = 18
-const TOP_MAX = 80
-const LEFT_MIN = 20
-const LEFT_MAX = 75
+// Clamp bounds for the thread panel's scrolling height, in px.
+const THREAD_H_MIN = 90
+const THREAD_H_MAX = 900
 
 function clamp(value, min, max) {
   const n = Number(value)
@@ -65,8 +62,7 @@ function persist(key, value) {
 export const useUiStore = defineStore('ui', {
   state: () => ({
     anonymous: loadBool(STORAGE_KEY),
-    topPct: loadNum(TOP_KEY, 58, TOP_MIN, TOP_MAX),
-    leftPct: loadNum(LEFT_KEY, 42, LEFT_MIN, LEFT_MAX),
+    threadPanelH: loadNum(THREAD_H_KEY, 260, THREAD_H_MIN, THREAD_H_MAX),
     density: loadDensity(),
     // Off by default: senders who can never be scored are hidden until asked for.
     showAllSenders: loadBool(SHOW_ALL_SENDERS_KEY),
@@ -83,14 +79,9 @@ export const useUiStore = defineStore('ui', {
       persist(SHOW_ALL_SENDERS_KEY, this.showAllSenders)
     },
 
-    setTopPct(value) {
-      this.topPct = clamp(value, TOP_MIN, TOP_MAX)
-      persist(TOP_KEY, this.topPct)
-    },
-
-    setLeftPct(value) {
-      this.leftPct = clamp(value, LEFT_MIN, LEFT_MAX)
-      persist(LEFT_KEY, this.leftPct)
+    setThreadPanelH(value) {
+      this.threadPanelH = clamp(value, THREAD_H_MIN, THREAD_H_MAX)
+      persist(THREAD_H_KEY, this.threadPanelH)
     },
 
     setDensity(value) {

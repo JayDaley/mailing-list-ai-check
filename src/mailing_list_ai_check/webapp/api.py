@@ -323,6 +323,7 @@ def parse_filters(args: Any) -> MessageFilters:
         has_score=_parse_bool("has_score", args.get("has_score")),
         cpm_min=cpm_min,
         cpm_max=cpm_max,
+        thread=_parse_int("thread", args.get("thread")),
         page=page,
         per_page=per_page,
         sort=sort,
@@ -1788,6 +1789,40 @@ def list_thread_graph() -> Any:
 
     graph = store.thread_graph(list_row.id, start=start, end=end)
     return jsonify({"list": list_name, **graph})
+
+
+@api_bp.get("/threads")
+def list_threads() -> Any:
+    """The reply threads in one dashboard scope (the thread panel and thread picker).
+
+    Query params: ``list`` (a list name) and/or one sender — ``person`` (a
+    person id) or ``address`` (an email), as the message filters define them —
+    plus an optional ``q`` (case-insensitive substring of the thread's root
+    subject). With a list alone every thread on it is returned; with a sender,
+    only the threads the sender took part in (on the list when one is given,
+    otherwise on every list the sender posted to). No list and no sender, both
+    ``person`` and ``address``, or bad input is a 400; an unknown list or sender
+    yields no threads.
+
+    Returns ``{"start": s, "end": e, "total": n, "buckets": [...], "threads":
+    [...]}``. A thread is one connected component of the list's ``In-Reply-To``
+    links, identified by its root (oldest) message's primary key, which the
+    ``thread`` message filter accepts. See :meth:`Store.thread_summaries` for
+    the thread and point shapes.
+    """
+    args = request.args
+    list_name = _parse_text("list", args.get("list"), _MAX_LIST_NAME_LEN)
+    person_id = _parse_int("person", args.get("person"))
+    address = _parse_text("address", args.get("address"), _MAX_EMAIL_LEN)
+    q = _parse_text("q", args.get("q"), _MAX_Q_LEN)
+    if person_id is not None and address is not None:
+        raise ApiError("pass at most one of 'person' or 'address'")
+    if list_name is None and person_id is None and address is None:
+        raise ApiError("pass a 'list', a sender ('person' or 'address'), or both")
+    result = get_store().thread_summaries(
+        list_name=list_name, person_id=person_id, address=address, q=q
+    )
+    return jsonify({**result, "buckets": list(TIMELINE_BUCKETS)})
 
 
 @api_bp.get("/addresses")

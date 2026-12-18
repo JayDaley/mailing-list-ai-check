@@ -3,6 +3,13 @@
 // clear), a horizontally-scrolling grid table with a sticky header + column
 // filter row, infinite-scroll rows, and a loaded-count footer. It is the primary
 // writer of the filters store and the driver of the shared messages store.
+//
+// The List column is left out while a list is in scope and the From column
+// while a sender is (or in anonymous mode): the scope heading names them. The
+// table's minimum width shrinks by exactly the hidden columns' widths and by
+// nothing else, so the visible columns never get narrower than they need. The
+// Subject filter cell also holds the thread picker, which suggests the threads
+// of the current list / sender scope (the scope store's) as you type.
 import { ref, computed, watch, onMounted } from 'vue'
 
 import { get, apiUrl, postForm } from '../api'
@@ -20,6 +27,7 @@ import { useFiltersStore } from '../stores/filters'
 import { useUiStore } from '../stores/ui'
 import { useMessagesStore } from '../stores/messages'
 import { useCapabilitiesStore } from '../stores/capabilities'
+import { useScopeStore } from '../stores/scope'
 import ExportModal from './ExportModal.vue'
 import MixBar from './MixBar.vue'
 import TimelineRug from './TimelineRug.vue'
@@ -31,6 +39,7 @@ const filters = useFiltersStore()
 const ui = useUiStore()
 const messages = useMessagesStore()
 const capabilities = useCapabilitiesStore()
+const scope = useScopeStore()
 
 // --- reference data (lists / persons) ---
 const lists = ref([]) // [{name, message_count}] — only lists with messages
@@ -155,8 +164,35 @@ const mixCaption = computed(() => {
   if (mixTooShort.value > 0) parts.push(part('Too short', mixTooShort.value))
   return parts.join(' · ')
 })
+// While no filter beyond the scope (list, sender) is set, the table's set is
+// exactly the scope, whose summary and timeline the scope store has already
+// fetched: they are reused rather than requested twice.
+const NON_SCOPE_KEYS = [
+  'date_from',
+  'date_to',
+  'label',
+  'min_likelihood',
+  'max_likelihood',
+  'q',
+  'has_score',
+  'cpm_min',
+  'cpm_max',
+  'thread',
+]
+const sameAsScope = computed(() => NON_SCOPE_KEYS.every((k) => filters[k] === '' || filters[k] == null))
+watch(
+  () => [sameAsScope.value, scope.summary],
+  () => {
+    if (!sameAsScope.value) return
+    mixCounts.value = scope.summary?.label_distribution || {}
+    mixTooShort.value = scope.summary?.too_short || 0
+  },
+  { immediate: true },
+)
+
 let mixToken = 0
 async function loadMix() {
+  if (sameAsScope.value) return
   const token = ++mixToken
   try {
     const data = await get('/summary', filters.asParams)
@@ -176,21 +212,23 @@ async function loadMix() {
 // GET /api/messages/timeline returns the filtered set's dated messages as slim
 // [id, t, bucket] points, so the rug always shows exactly the set the table
 // pages through.
-const timelinePoints = ref([])
+const ownTimeline = ref([])
+const timelinePoints = computed(() => (sameAsScope.value ? scope.timeline.points : ownTimeline.value))
 let timelineToken = 0
 async function loadTimeline() {
+  if (sameAsScope.value) return
   const token = ++timelineToken
   try {
     const data = await get('/messages/timeline', filters.asParams)
     if (token === timelineToken) {
-      timelinePoints.value = (data?.points || []).map(([id, t, bucket]) => ({
+      ownTimeline.value = (data?.points || []).map(([id, t, bucket]) => ({
         id,
         t: t * 1000,
         bucket: TIMELINE_BUCKETS[bucket] || 'unscored',
       }))
     }
   } catch {
-    if (token === timelineToken) timelinePoints.value = []
+    if (token === timelineToken) ownTimeline.value = []
   }
 }
 
@@ -215,6 +253,7 @@ const filterKey = computed(() =>
     filters.has_score,
     filters.cpm_min,
     filters.cpm_max,
+    filters.thread,
     filters.sort,
     filters.order,
   ]),
@@ -242,20 +281,36 @@ const b = (v) => (v !== '' && v != null ? ACTIVE : IDLE)
 // does not use (the same purple as the detail drawer's humanized swatch).
 const HUMANIZED_COLOR = OBSERVABLE_10.purple
 
-// --- grid columns (From collapses to 0 in anonymous mode) ---
+// --- grid columns ---
 // Date · List · From · Subject · Analysis (prediction + Humanizer pills) ·
 // AI Score (per-window scores) · Chars · Chars/min (the reply-timing rate).
 // The filter row stacks its controls two deep, so Date needs room for only one
-// date input and List gains the rest.
+// date input and List gains the rest. List is hidden while a list is in scope,
+// From while a sender is or in anonymous mode.
+const LIST_W = 156
+const FROM_W = 170
+// The full table's minimum width; a hidden column gives back its own width.
+const FULL_MIN_W = 1250
+const showList = computed(() => !filters.list)
+const showFrom = computed(() => !ui.anonymous && !filters.person && !filters.address)
 const gridCols = computed(() =>
-  ui.anonymous
-    ? '120px 156px 0px minmax(200px, 1fr) 160px 220px 64px 92px'
-    : '120px 156px 170px minmax(200px, 1fr) 160px 220px 64px 92px',
+  [
+    '120px',
+    showList.value ? `${LIST_W}px` : null,
+    showFrom.value ? `${FROM_W}px` : null,
+    'minmax(200px, 1fr)',
+    '160px',
+    '220px',
+    '64px',
+    '92px',
+  ]
+    .filter(Boolean)
+    .join(' '),
+)
+const minTableW = computed(
+  () => FULL_MIN_W - (showList.value ? 0 : LIST_W) - (showFrom.value ? 0 : FROM_W),
 )
 const cellPad = computed(() => (ui.density === 'comfortable' ? '6px 10px' : '2px 10px'))
-const fromCellPad = computed(() => (ui.anonymous ? '0' : cellPad.value))
-const fromHeadPad = computed(() => (ui.anonymous ? '0' : '5px 10px 2px'))
-const fromFilterPad = computed(() => (ui.anonymous ? '0' : '3px 10px 5px'))
 
 // --- sorting ---
 const dateInd = computed(() =>
@@ -324,12 +379,46 @@ function setQ(e) {
   qTimer = setTimeout(() => filters.setFilter('q', val), 250)
 }
 
+// --- thread picker ---
+// Suggests the threads of the current scope (the scope store's, newest first)
+// whose subject contains the typed text; picking one sets the `thread` filter.
+// The closed input shows the selected thread's subject. With nothing in scope
+// there are no threads to suggest.
+const threadInput = ref('')
+const threadDdOpen = ref(false)
+const threadInputVal = computed(() => (threadDdOpen.value ? threadInput.value : scope.threadName))
+const THREAD_SUGGESTIONS = 40
+const threadOptions = computed(() => {
+  const q = threadInput.value.trim().toLowerCase()
+  const hits = scope.threads.filter((t) => !q || t.subject.toLowerCase().includes(q))
+  return {
+    shown: hits.slice(0, THREAD_SUGGESTIONS).map((t) => ({
+      id: t.id,
+      subject: t.subject,
+      note: `${fmtInt(t.count)} msgs${scope.kind === 'sender' ? ` · ${t.list}` : ''}`,
+    })),
+    more: Math.max(0, hits.length - THREAD_SUGGESTIONS),
+  }
+})
+function openThreadDd() {
+  threadDdOpen.value = true
+  threadInput.value = ''
+}
+function blurThreadDd() {
+  setTimeout(() => {
+    threadDdOpen.value = false
+  }, 120)
+}
+function pickThread(opt) {
+  filters.setFilter('thread', opt ? String(opt.id) : '')
+  threadDdOpen.value = false
+}
+
 // --- chips ---
 const chips = computed(() => {
+  // The scope (list, sender, thread) is named, with its own ×, by the scope
+  // heading, so the toolbar lists only the other filters.
   const defs = [
-    ['list', 'list'],
-    ['person', 'sender'],
-    ['address', 'from'],
     ['label', 'label'],
     ['q', 'q'],
     ['min_likelihood', 'min'],
@@ -345,8 +434,7 @@ const chips = computed(() => {
     const raw = filters[key]
     if (raw === '' || raw == null) continue
     let val = raw
-    if (key === 'person') val = personsById.value[raw]?.name || raw
-    else if (key === 'has_score') val = raw === 'true' ? 'yes' : 'no'
+    if (key === 'has_score') val = raw === 'true' ? 'yes' : 'no'
     out.push({ key, label: `${name}=${val}` })
   }
   return out
@@ -368,6 +456,7 @@ function clearAll() {
     has_score: '',
     cpm_min: '',
     cpm_max: '',
+    thread: '',
   })
 }
 
@@ -490,6 +579,8 @@ async function onImportFile(e) {
     messages.refresh()
     loadMix()
     loadTimeline()
+    scope.loadRef()
+    scope.refresh()
   } catch (err) {
     showStatus(err instanceof Error ? err.message : String(err), true)
   } finally {
@@ -669,15 +760,13 @@ const isEmpty = computed(() => !messages.loading && messages.total === 0)
 
     <!-- scroll region -->
     <div class="messages-scroll" @scroll="onScroll">
-      <div style="min-width: 1250px;">
+      <div :style="{ minWidth: minTableW + 'px' }">
         <div class="messages-sticky">
           <!-- header row -->
           <div class="messages-grid messages-head" :style="{ gridTemplateColumns: gridCols }">
             <div class="col-head sortable" @click="sortBy('date')">Date{{ dateInd }}</div>
-            <div class="col-head">List</div>
-            <div class="col-head" :style="{ padding: fromHeadPad, overflow: 'hidden' }">
-              <template v-if="!ui.anonymous">From</template>
-            </div>
+            <div v-if="showList" class="col-head">List</div>
+            <div v-if="showFrom" class="col-head">From</div>
             <div class="col-head">Subject</div>
             <div class="col-head">Analysis</div>
             <div class="col-head sortable" @click="sortBy('fraction_ai')">
@@ -715,7 +804,7 @@ const isEmpty = computed(() => !messages.loading && messages.total === 0)
                 @change="(e) => filters.setFilter('date_to', e.target.value)"
               />
             </div>
-            <div class="fcell" style="position: relative;">
+            <div v-if="showList" class="fcell" style="position: relative;">
               <input
                 type="text"
                 placeholder="any list…"
@@ -740,15 +829,8 @@ const isEmpty = computed(() => !messages.loading && messages.total === 0)
                 <div v-if="listNoMatch" class="list-dropdown-empty">no matching lists</div>
               </div>
             </div>
-            <div
-              class="fcell"
-              :style="{
-                padding: fromFilterPad,
-                overflow: ui.anonymous ? 'hidden' : 'visible',
-                position: 'relative',
-              }"
-            >
-              <template v-if="!ui.anonymous">
+            <div v-if="showFrom" class="fcell" style="position: relative;">
+              <template v-if="showFrom">
                 <input
                   type="text"
                   placeholder="anyone…"
@@ -790,7 +872,7 @@ const isEmpty = computed(() => !messages.loading && messages.total === 0)
                 />
               </template>
             </div>
-            <div class="fcell">
+            <div class="fcell" style="position: relative;">
               <input
                 type="search"
                 placeholder="subject / text…"
@@ -800,6 +882,42 @@ const isEmpty = computed(() => !messages.loading && messages.total === 0)
                 :style="{ border: `1px solid ${b(filters.q)}` }"
                 @input="setQ"
               />
+              <input
+                type="text"
+                placeholder="thread…"
+                :value="threadInputVal"
+                title="Thread (type to search the threads in scope)"
+                class="fctl"
+                style="width: 100%;"
+                :style="{ border: `1px solid ${b(filters.thread)}` }"
+                @input="(e) => { threadInput = e.target.value; threadDdOpen = true }"
+                @focus="openThreadDd"
+                @blur="blurThreadDd"
+              />
+              <div v-if="threadDdOpen" class="list-dropdown thread-dropdown">
+                <div v-if="filters.thread" class="list-dropdown-item" @mousedown="pickThread(null)">
+                  <span style="font-weight: 600; color: #1f52bf;">(any thread)</span>
+                </div>
+                <div
+                  v-for="o in threadOptions.shown"
+                  :key="o.id"
+                  class="list-dropdown-item"
+                  @mousedown="pickThread(o)"
+                >
+                  <span class="from-option-name">{{ o.subject }}</span>
+                  <span style="color: #8a929b; flex: none;">{{ o.note }}</span>
+                </div>
+                <div v-if="scope.kind === 'all'" class="list-dropdown-empty">
+                  choose a list or a sender to search its threads
+                </div>
+                <div v-else-if="scope.threadsLoading" class="list-dropdown-empty">loading threads…</div>
+                <div v-else-if="!threadOptions.shown.length" class="list-dropdown-empty">
+                  no matching threads
+                </div>
+                <div v-else-if="threadOptions.more" class="list-dropdown-empty">
+                  {{ fmtInt(threadOptions.more) }} more — keep typing to narrow
+                </div>
+              </div>
             </div>
             <div class="fcell">
               <select
@@ -873,12 +991,11 @@ const isEmpty = computed(() => !messages.loading && messages.total === 0)
             <div class="cell cell-mono cell-muted" :style="{ padding: cellPad, whiteSpace: 'nowrap' }">
               {{ m.dateStr }}
             </div>
-            <div class="cell cell-ellipsis" :style="{ padding: cellPad }">
+            <div v-if="showList" class="cell cell-ellipsis" :style="{ padding: cellPad }">
               <a href="#" class="cell-link cell-link-mono" title="Filter to this list" @click.prevent.stop="filterList(m.list)">{{ m.list }}</a>
             </div>
-            <div class="cell cell-ellipsis" :style="{ padding: fromCellPad }">
+            <div v-if="showFrom" class="cell cell-ellipsis" :style="{ padding: cellPad }">
               <a
-                v-if="!ui.anonymous"
                 href="#"
                 class="cell-link"
                 :title="m.fromTitle"
@@ -1134,6 +1251,13 @@ select.fctl {
 .from-dropdown {
   right: auto;
   width: 300px;
+}
+/* Thread subjects run long: the picker escapes the Subject column too. */
+.thread-dropdown {
+  top: 53px;
+  right: auto;
+  width: 440px;
+  max-height: 260px;
 }
 .from-option-name {
   font-weight: 600;

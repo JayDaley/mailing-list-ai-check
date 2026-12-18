@@ -1,21 +1,18 @@
 <script setup>
-// The right / lower "Senders" pane. Two modes driven by the shared filters:
+// The "Senders" table: one row per person (a linked address group) or per
+// unlinked address, searchable and sortable, with infinite scroll and the ⇄
+// link-management popover. A `list` filter narrows the table to senders who
+// posted to that list (counts and mix bars scoped to it). Shown in the lower
+// band of the nothing-selected screen, in the scope heading's "+ sender"
+// picker and behind the list chip strip's "+N more". Clicking a name puts that
+// sender in scope; the sender's figures, timeline, threads and per-list
+// activity then live in the scope heading, the thread panel and the chip strip.
 //
-//   1. Senders table (default): one row per person (a linked address group) or
-//      per unlinked address, searchable and sortable, with infinite scroll and
-//      the ⇄ link-management popover. A `list` filter narrows the table to
-//      senders who posted to that list (counts and mix bars scoped to it).
-//   2. Sender detail (a `person`/`address` filter): the sender's aggregates
-//      across all lists from GET /api/summary — posts, detection-mix summary,
-//      and per-list activity with a detection bar and two reply rugs per list.
-//
-// Hidden entirely in anonymous mode (Dashboard v-if's it away).
+// Hidden entirely in anonymous mode.
 //
 // Data:   GET /api/senders?q&sort&order&page&list  (paged, appended on scroll)
 //         GET /api/persons                    (the "add to existing sender" list)
 //         GET /api/persons/suggestions        (same-name unlinked-address groups)
-//         GET /api/summary?person|address     (the sender detail card)
-//         GET /api/senders/reply-rugs?person|address  (the two reply rugs)
 //         GET /api/senders/timelines?persons|addresses&list  (per-sender rugs)
 // Mutations: POST/PUT/DELETE /api/persons     (link / rename / detach / unlink)
 import { ref, computed, watch, onMounted } from 'vue'
@@ -23,11 +20,10 @@ import { useRoute, useRouter } from 'vue-router'
 
 import { get, postJson, putJson, del } from '../api'
 import { fmtInt } from '../lib/format'
-import { TIMELINE_BUCKETS, rugBucket } from '../lib/labels'
+import { TIMELINE_BUCKETS } from '../lib/labels'
 import { useFiltersStore } from '../stores/filters'
 import { useUiStore } from '../stores/ui'
 import MixBar from './MixBar.vue'
-import MixSummary from './MixSummary.vue'
 import TimelineRug from './TimelineRug.vue'
 
 const filters = useFiltersStore()
@@ -183,201 +179,16 @@ onMounted(() => {
   refresh()
   loadPersons()
   loadSuggestions()
-  loadDetail()
-  loadReplyRugs()
-  loadDetailHistory()
 })
-
-// --- sender detail mode -------------------------------------------------------
-const detailMode = computed(() => !!(filters.person || filters.address))
-
-// The detail aggregates over the sender alone (across all lists), regardless of
-// the other filters active on the messages table. A linked address rolls up to
-// its owning person.
-const detailParams = computed(() => {
-  if (!detailMode.value) return null
-  if (filters.person) return { person: filters.person }
-  const owner = persons.value.find((p) =>
-    (p.addresses || []).some((a) => a.email === filters.address),
-  )
-  return owner ? { person: String(owner.id) } : { address: filters.address }
-})
-
-const detailSummary = ref(null)
-const detailLoading = ref(false)
-const detailError = ref(null)
-let detailToken = 0
-async function loadDetail() {
-  const params = detailParams.value
-  if (!params) return
-  const token = ++detailToken
-  detailLoading.value = true
-  detailError.value = null
-  try {
-    const data = await get('/summary', params)
-    if (token === detailToken) detailSummary.value = data
-  } catch (err) {
-    if (token === detailToken) {
-      detailSummary.value = null
-      detailError.value = err instanceof Error ? err.message : String(err)
-    }
-  } finally {
-    if (token === detailToken) detailLoading.value = false
-  }
-}
-
-// --- reply rugs (per list, every message each way) ----------------------------
-// GET /api/senders/reply-rugs returns one entry per list the sender posted to:
-// `replied_to` (the messages this sender's replies on that list point at) and
-// `reply_from` (other senders' replies to this sender's messages there). The
-// endpoint is uncapped; TimelineRug adapts each rug to its cell, so any volume
-// is accepted.
-const replyRugs = ref({}) // list name -> {repliedTo: [point], replyFrom: [point]}
-let rugToken = 0
-
-// One timeline point per message: its prediction bucket — or the too-short
-// gate, which the tooltip names where the bucket would otherwise sit — at the
-// message's place on the time axis.
-function rugPoint(m) {
-  return {
-    id: m.id,
-    t: Date.parse(m.date),
-    bucket: rugBucket(m.prediction_short || m.label || null, m.extraction_status === 'too_short'),
-    subject: m.subject || '(no subject)',
-  }
-}
-
-async function loadReplyRugs() {
-  const params = detailParams.value
-  if (!params) return
-  const token = ++rugToken
-  try {
-    const data = await get('/senders/reply-rugs', params)
-    if (token !== rugToken) return
-    const byList = {}
-    for (const entry of data?.by_list || []) {
-      byList[entry.list] = {
-        repliedTo: (entry.replied_to || []).map(rugPoint),
-        replyFrom: (entry.reply_from || []).map(rugPoint),
-      }
-    }
-    replyRugs.value = byList
-  } catch {
-    if (token === rugToken) replyRugs.value = {}
-  }
-}
-
-// The detail card's history rug: the sender's messages across all lists, on
-// the corpus-wide domain, so the quiet lead-in before their first post stays
-// visible.
-const detailHistory = ref(null) // {points: [{id, t, bucket}], start, end} or null
-let detailHistoryToken = 0
-async function loadDetailHistory() {
-  const params = detailParams.value
-  if (!params) return
-  const token = ++detailHistoryToken
-  try {
-    const data = await get(
-      '/senders/timelines',
-      params.person ? { persons: params.person } : { addresses: params.address },
-    )
-    if (token !== detailHistoryToken) return
-    const entry = params.person
-      ? data?.persons?.[String(params.person)]
-      : data?.addresses?.[(params.address || '').trim().toLowerCase()]
-    detailHistory.value = {
-      points: historyPoints(entry),
-      start: data?.start != null ? data.start * 1000 : null,
-      end: data?.end != null ? data.end * 1000 : null,
-    }
-  } catch {
-    if (token === detailHistoryToken) detailHistory.value = null
-  }
-}
-
-// A binned column of the detail card's history rug was clicked: filter the
-// messages pane (already scoped to this sender) to the bin's date span.
-function applyHistoryRange(range) {
-  filters.patch({ date_from: range.from, date_to: range.to })
-}
 
 function openRugMessage(id) {
   router.push({ path: `/messages/${id}`, query: route.query })
 }
 
-// A binned rug column was clicked: filter the messages pane to that list and
-// the bin's date span (the sender filter stays active).
-function applyRugRange(list, range) {
-  filters.patch({ list, date_from: range.from, date_to: range.to })
-}
-
-// Refetch whenever the driving filter (or the address→person resolution, once
-// /api/persons arrives) changes.
-const detailKey = computed(() => JSON.stringify(detailParams.value))
-watch(detailKey, () => {
-  loadDetail()
-  loadReplyRugs()
-  loadDetailHistory()
-})
-
-const detailCard = computed(() => {
-  const s = detailSummary.value
-  if (!s) return null
-  let name = ''
-  let emails = []
-  if (filters.person) {
-    const p = persons.value.find((x) => String(x.id) === String(filters.person))
-    name = p ? p.canonical_name : '?'
-    emails = p ? (p.addresses || []).map((a) => a.email) : []
-  } else {
-    // Address filter: a linked address shows its owning person; otherwise the
-    // address's display name — from the loaded senders table if it's there,
-    // else from the summary's by_address rows — falling back to the address.
-    const owner = persons.value.find((p) =>
-      (p.addresses || []).some((a) => a.email === filters.address),
-    )
-    if (owner) {
-      name = owner.canonical_name
-      emails = (owner.addresses || []).map((a) => a.email)
-    } else {
-      const row = senders.value.find(
-        (e) => e.type === 'address' && (e.emails || []).includes(filters.address),
-      )
-      const addr = (s.by_address || []).find((a) => a.email === filters.address)
-      name = row?.name || addr?.display_name || filters.address
-      emails = [filters.address]
-    }
-  }
-  return {
-    name,
-    emails,
-    total: fmtInt(s.total),
-    mix: s.label_distribution || {},
-    tooShort: s.too_short || 0,
-    byList: (s.by_list || []).map((r) => ({
-      list: r.list,
-      count: fmtInt(r.count),
-      counts: r.label_counts || {},
-      // Gated under the reliability floor: the mix bar's trailing grey segment.
-      tooShort: r.too_short_count || 0,
-      // The rugs load separately, so a row may render before (or without) them.
-      repliedTo: replyRugs.value[r.list]?.repliedTo || [],
-      replyFrom: replyRugs.value[r.list]?.replyFrom || [],
-      click: () => filters.setFilter('list', r.list),
-    })),
-  }
-})
-
-function closeDetail() {
-  filters.patch({ person: '', address: '' })
-}
-
 const paneSub = computed(() =>
-  detailMode.value
-    ? 'sender across all lists'
-    : filters.list
-      ? `senders on ${filters.list} · manage address links with ⇄`
-      : 'by emails sent · manage address links with ⇄',
+  filters.list
+    ? `senders on ${filters.list} · manage address links with ⇄`
+    : 'by emails sent · manage address links with ⇄',
 )
 
 // --- search (debounced) -----------------------------------------------------
@@ -570,7 +381,6 @@ async function assignToExisting(row) {
       <span class="pane-title">Senders</span>
       <span class="pane-subtitle">{{ paneSub }}</span>
       <label
-        v-if="!detailMode"
         class="show-all"
         title="Show senders whose mail is all auto-generated, and so is never scored, and shared addresses that carry many people's mail"
       >
@@ -587,7 +397,6 @@ async function assignToExisting(row) {
       </label>
       <span style="flex: 1;"></span>
       <input
-        v-if="!detailMode"
         type="search"
         placeholder="search senders…"
         :value="qLocal"
@@ -596,80 +405,7 @@ async function assignToExisting(row) {
       />
     </div>
 
-    <!-- sender detail -->
-    <div v-if="detailMode" class="pane-body senders-detail">
-      <div v-if="detailLoading && !detailCard" class="detail-status">loading…</div>
-      <div v-else-if="detailError" class="detail-status detail-error">{{ detailError }}</div>
-      <template v-else-if="detailCard">
-        <div class="detail-head">
-          <div class="detail-name">{{ detailCard.name }}</div>
-          <button class="close-x" title="Clear selection" @click="closeDetail">×</button>
-        </div>
-        <div v-for="e in detailCard.emails" :key="e" class="detail-email mono">{{ e }}</div>
-        <div class="detail-stats">
-          <div class="tile">
-            <div class="tile-val">{{ detailCard.total }}</div>
-            <div class="tile-cap">Posts</div>
-          </div>
-          <div class="detail-mix">
-            <TimelineRug
-              v-if="detailHistory && detailHistory.points.length"
-              :points="detailHistory.points"
-              :start="detailHistory.start"
-              :end="detailHistory.end"
-              :height="26"
-              @open="openRugMessage"
-              @range="applyHistoryRange"
-            />
-            <MixSummary
-              :counts="detailCard.mix"
-              :too-short="detailCard.tooShort"
-              :clickable="true"
-              @select="(l) => filters.setFilter('label', l)"
-            />
-          </div>
-        </div>
-        <div class="section-head">Activity by list</div>
-        <div class="minirow-head">
-          <span>List</span>
-          <span style="text-align: right;">Msgs</span>
-          <span>Analysis</span>
-          <span>Replied to</span>
-          <span>Reply from</span>
-        </div>
-        <div
-          v-for="r in detailCard.byList"
-          :key="r.list"
-          class="minirow"
-          title="Filter to this list"
-          @click="r.click"
-        >
-          <span class="minirow-name mono">{{ r.list }}</span>
-          <span class="minirow-count mono">{{ r.count }}</span>
-          <MixBar :counts="r.counts" :too-short="r.tooShort" :height="9" />
-          <span v-if="!r.repliedTo.length" class="minirow-none">—</span>
-          <TimelineRug
-            v-else
-            class="mini-rug"
-            :points="r.repliedTo"
-            :height="14"
-            @open="openRugMessage"
-            @range="(rg) => applyRugRange(r.list, rg)"
-          />
-          <span v-if="!r.replyFrom.length" class="minirow-none">—</span>
-          <TimelineRug
-            v-else
-            class="mini-rug"
-            :points="r.replyFrom"
-            :height="14"
-            @open="openRugMessage"
-            @range="(rg) => applyRugRange(r.list, rg)"
-          />
-        </div>
-      </template>
-    </div>
-
-    <div v-else class="pane-body senders-scroll" @scroll="onScroll">
+    <div class="pane-body senders-scroll" @scroll="onScroll">
       <!-- sticky column header -->
       <div class="senders-head">
         <span class="sortable" @click="sortName">Sender{{ nameInd }}</span>
@@ -787,7 +523,7 @@ async function assignToExisting(row) {
       <div v-if="empty" class="senders-empty">No senders match this search.</div>
     </div>
 
-    <div v-if="!detailMode" class="senders-footer">{{ loadedNote }}</div>
+    <div class="senders-footer">{{ loadedNote }}</div>
 
     <!-- click-catcher closes the open popover -->
     <div v-if="openPop" class="pop-catcher" @click="closePop"></div>
@@ -799,132 +535,6 @@ async function assignToExisting(row) {
   font-family: var(--mono);
 }
 
-/* --- sender detail mode --- */
-.senders-detail {
-  padding: 10px 12px;
-}
-.detail-status {
-  font-size: 11.5px;
-  color: var(--text-muted);
-  padding: 4px 0;
-}
-.detail-error {
-  color: var(--danger);
-}
-.detail-head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-}
-.detail-name {
-  font-size: 14px;
-  font-weight: 700;
-}
-.close-x {
-  border: none;
-  background: none;
-  color: var(--text-muted);
-  cursor: pointer;
-  font-size: 14px;
-  padding: 0 2px;
-}
-.detail-email {
-  font-size: 10.5px;
-  color: var(--text-secondary);
-}
-.detail-stats {
-  display: flex;
-  gap: 10px;
-  align-items: flex-start;
-  margin-top: 8px;
-}
-/* The sender's history rug above the aggregate MixSummary. */
-.detail-mix {
-  flex: 1;
-  min-width: 0;
-  padding-top: 1px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.tile {
-  background: var(--tile);
-  border-radius: 4px;
-  padding: 5px 8px;
-  flex: none;
-  min-width: 52px;
-}
-.tile-val {
-  font-size: 14px;
-  font-weight: 700;
-  font-family: var(--mono);
-}
-.tile-cap {
-  font-size: 9.5px;
-  color: var(--text-muted);
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  font-weight: 700;
-}
-.section-head {
-  font-size: 10px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  color: var(--text-muted);
-  margin: 12px 0 3px;
-}
-/* Activity-by-list table. Five columns: list, message count, the detection mix
-   bar, and the two reply rugs (adaptive TimelineRug strips). */
-.minirow-head,
-.minirow {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 36px 96px 104px 104px;
-  gap: 6px;
-  align-items: center;
-}
-.minirow-head {
-  border-bottom: 1px solid var(--border);
-  padding: 0 0 2px;
-  font-size: 9.5px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  color: var(--text-muted);
-}
-.minirow {
-  border-bottom: 1px solid var(--border-row);
-  cursor: pointer;
-  padding: 3px 0;
-  font-size: 11.5px;
-}
-.minirow:hover {
-  background: var(--hover-row);
-}
-.minirow-name {
-  font-weight: 500;
-  color: var(--text-name);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.minirow:hover .minirow-name {
-  color: var(--accent);
-}
-.minirow-count {
-  text-align: right;
-  color: var(--text-secondary);
-}
-.minirow-none {
-  color: var(--text-muted);
-  font-family: var(--mono);
-}
-
-/* --- reply rugs (table-cell scale of the per-list rug in ListsPane) --- */
-.mini-rug {
-  align-self: center;
-}
 /* --- "Show All" toggle switch: identical to the Lists pane's control --- */
 .show-all {
   display: inline-flex;
